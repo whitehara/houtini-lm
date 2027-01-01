@@ -46,6 +46,7 @@ jobs:
           push: false
           load: true
           tags: houtini-lm:smoke
+          labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
@@ -56,6 +57,7 @@ jobs:
           context: .
           push: true
           tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
@@ -92,6 +94,7 @@ jobs:
           docker run --rm -d --name smoke-http \
             -p 127.0.0.1:3000:3000 \
             -e HOUTINI_LM_TRANSPORT=http \
+            -e MCP_AUTH_MODE=disabled \
             -e HOUTINI_LM_ENDPOINT_URL=http://127.0.0.1:9/v1 \
             houtini-lm:smoke
           sleep 5
@@ -119,4 +122,26 @@ jobs:
             exit 1
           fi
           docker stop smoke-http
+        timeout-minutes: 1
+
+      # The image defaults to Access mode: a request without a JWT gets 403.
+      # Team domain and AUD are dummies.
+      - name: Smoke test (PR — Access mode)
+        if: github.event_name == 'pull_request'
+        run: |
+          docker run --rm -d --name smoke-access \
+            -p 127.0.0.1:3001:3000 \
+            -e HOUTINI_LM_TRANSPORT=http \
+            -e HOUTINI_LM_ENDPOINT_URL=http://127.0.0.1:9/v1 \
+            -e CF_ACCESS_TEAM_DOMAIN=https://example.cloudflareaccess.com \
+            -e CF_ACCESS_AUD=0000000000000000000000000000000000000000000000000000000000000000 \
+            houtini-lm:smoke
+          sleep 5
+          code=$(curl -s -o /dev/null -w '%{http_code}' -X POST http://127.0.0.1:3001/mcp --max-time 20)
+          docker logs smoke-access || true
+          docker stop smoke-access
+          if [ "$code" != "403" ]; then
+            echo "::error::Expected 403 without an Access JWT, got $code"
+            exit 1
+          fi
         timeout-minutes: 1

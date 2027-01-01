@@ -22,6 +22,7 @@
     "test:conversations:stdio": "node scripts/test-conversations-stdio-e2e.mjs",
     "test:progress": "node scripts/test-progress-notifications.mjs",
     "test:http": "node scripts/test-http-transport.mjs",
+    "test:access": "node scripts/test-access-e2e.mjs",
     "test:lock": "node scripts/verify-inference-lock.mjs",
     "build": "tsc && node scripts/add-shebang.mjs",
     "dev": "tsc --watch",
@@ -59,7 +60,8 @@
     "url": "https://github.com/sponsors/houtini-ai"
   },
   "dependencies": {
-    "@modelcontextprotocol/sdk": "^1.26.0"
+    "@modelcontextprotocol/sdk": "^1.26.0",
+    "jose": "^6.3.1"
   },
   "devDependencies": {
     "@types/node": "^22.5.0",

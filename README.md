@@ -117,9 +117,12 @@ Register it with Claude Code the same way, swapping `command`/`args` for `docker
 
 By default houtini-lm speaks MCP over stdio — one process per client, as shown above. Set `HOUTINI_LM_TRANSPORT=http` to switch it to Streamable HTTP instead, for a container that stays running and serves multiple clients/sessions:
 
+The container image requires [Cloudflare Access](#cloudflare-access) verification by default. To try it locally without that, turn verification off and publish the port on loopback only:
+
 ```bash
-docker run -d -p 3000:3000 \
+docker run -d -p 127.0.0.1:3000:3000 \
   -e HOUTINI_LM_TRANSPORT=http \
+  -e MCP_AUTH_MODE=disabled \
   -e HOUTINI_LM_ENDPOINT_URL=http://host.docker.internal:1234 \
   -v houtini-lm-state:/home/node/.houtini-lm \
   ghcr.io/whitehara/houtini-lm:latest
@@ -134,9 +137,23 @@ docker run -d -p 3000:3000 \
 
 The server also answers `GET /healthz` with `200 {"status":"ok"}`, independent of `HOUTINI_LM_HTTP_PATH`, for container orchestrator health checks.
 
-Each new session is a `POST` to `HOUTINI_LM_HTTP_PATH` with no `mcp-session-id` header; the response carries the session id in that same header, which the client then sends on every subsequent request. Send `DELETE` with the session id to end a session explicitly — there's currently no idle-session timeout, so a client that never deletes its session leaks it for the life of the process. When `HOUTINI_LM_CONVERSATION_OWNER_HEADER` is unset (the default), deleting a session also immediately discards any server-side conversations it owned (see [Server-side conversations](#server-side-conversations)) — there's no separate cleanup step for those. When that variable is set, conversations are owned by an authenticated caller identity instead of the session, so a session `DELETE` no longer discards them.
+Each new session is a `POST` to `HOUTINI_LM_HTTP_PATH` with no `mcp-session-id` header; the response carries the session id in that same header, which the client then sends on every subsequent request. Send `DELETE` with the session id to end a session explicitly — there's currently no idle-session timeout, so a client that never deletes its session leaks it for the life of the process. When the session itself owns your server-side conversations (the default), deleting it also immediately discards them; when a caller identity owns them, it doesn't. See [Isolation boundary](#server-side-conversations) for which applies.
 
-**This server does not authenticate HTTP requests.** Don't expose it directly to the internet — put an authenticating reverse proxy (e.g. [mcp-auth-proxy](https://github.com/sigbit/mcp-auth-proxy)) in front of it, and keep the container itself reachable only from that proxy.
+**Unless `MCP_AUTH_MODE=cloudflare-access` is set, this server does not authenticate HTTP requests.** Don't expose it directly to the internet — either use [Cloudflare Access](#cloudflare-access) verification, or put an authenticating reverse proxy (e.g. [mcp-auth-proxy](https://github.com/sigbit/mcp-auth-proxy)) in front of it, and keep the container itself reachable only from that proxy.
+
+#### Cloudflare Access
+
+With a Cloudflare Access self-hosted application (Managed OAuth) in front, the server verifies the `Cf-Access-Jwt-Assertion` header itself and rejects everything else with 403 (503 while the signing keys can't be fetched). The only exception is `GET /healthz` from loopback. Conversations, jobs and blobs are then owned by the verified `sub` claim (`email` if there is no `sub`) instead of the MCP session.
+
+| Variable | Description |
+|---|---|
+| `MCP_AUTH_MODE` | `cloudflare-access` or `disabled`. Unset: no verification when run from npm or source (with a warning over HTTP); startup fails if any `CF_ACCESS_*` variable is set without it. **The container image defaults to `cloudflare-access`**, so set `disabled` if something else authenticates for it. |
+| `CF_ACCESS_TEAM_DOMAIN` | `https://<team>.cloudflareaccess.com` |
+| `CF_ACCESS_AUD` | The application's AUD tag (64 hex characters) |
+| `CF_ACCESS_ALLOWED_EMAILS` | Optional comma-separated allow-list on the `email` claim |
+| `CF_ACCESS_CERTS_URL` | Testing only: overrides where signing keys are fetched from |
+
+`HOUTINI_LM_CONVERSATION_OWNER_HEADER` cannot be combined with `cloudflare-access` (startup fails).
 
 #### Docker Swarm
 
@@ -420,7 +437,7 @@ The reasoning-token overhead line is the canary for "is `reasoning_effort` actua
 
 ### `conversations`
 
-Manage server-side conversations started with `chat` or `custom_prompt`'s `start_conversation`. Scoped strictly to the conversations you own — this tool can never see, list, or touch another owner's conversations, and never reveals whether one exists elsewhere. What "owner" means depends on `HOUTINI_LM_CONVERSATION_OWNER_HEADER` — see [Isolation boundary](#server-side-conversations) below. Not listed in `tools/list` at all when `HOUTINI_LM_CONVERSATIONS` is disabled.
+Manage server-side conversations started with `chat` or `custom_prompt`'s `start_conversation`. Scoped strictly to the conversations you own — this tool can never see, list, or touch another owner's conversations, and never reveals whether one exists elsewhere. What "owner" means depends on `MCP_AUTH_MODE` and `HOUTINI_LM_CONVERSATION_OWNER_HEADER` — see [Isolation boundary](#server-side-conversations) below. Not listed in `tools/list` at all when `HOUTINI_LM_CONVERSATIONS` is disabled.
 
 | Parameter | Required | Default | What it does |
 |-----------|----------|---------|-------------|
@@ -487,12 +504,13 @@ Upload a large prompt in chunks, working around the MCP transport's per-request 
 
 **`custom_prompt`'s `context` gets special handling** — it's recorded into the conversation history only the first time it's sent for a given `conversation_id`. Resending the identical `context` string on every call is safe and won't duplicate it in the stored history — that's actually the recommended habit, because if `context` is ever trimmed out of the retained history as the conversation grows (see limits below), resending it re-adds it automatically on the next call. Omitting it after the first call also works, as long as it's still within the retained history.
 
-**Isolation boundary** — two modes, selected by whether `HOUTINI_LM_CONVERSATION_OWNER_HEADER` is set:
+**Isolation boundary** — three modes, selected by `MCP_AUTH_MODE` and `HOUTINI_LM_CONVERSATION_OWNER_HEADER` (jobs and blobs follow the same rule):
 
-- **Unset (default)** — a conversation is bound to the MCP *connection* that created it, never to a fixed or shared key. Over stdio that's the single local process for that client. Over HTTP it's the `mcp-session-id`; if a call arrives over HTTP with no session established yet, server-side conversations refuse outright rather than silently falling back to a shared key — that fallback would leak history across unrelated callers.
-- **Set** — a conversation is bound to the value of the named HTTP request header instead, so the same caller can continue it across MCP sessions/connections (useful behind a gateway that reconnects on every call — see [Troubleshooting](manual/troubleshooting.md)). This server never falls back to the MCP session key when the header is missing or unusable; it fails the call outright. **Only set this if the front-end proxy in front of this server replaces any client-supplied header of the same name on every request rather than appending to it** — an appending proxy would let a client spoof another user's identity. mcp-auth-proxy's `--header-mapping`/`HEADER_MAPPING` option is one way to produce such a header from an OIDC claim; consult its docs/source for the version you run to confirm it replaces rather than appends. As a second layer of defense, this server rejects the call outright if it ever sees more than one value for the header (a sign the header wasn't replaced) — but that check is not a substitute for a correctly configured proxy, only a way to fail loudly instead of silently trusting an ambiguous value.
+- **`MCP_AUTH_MODE=cloudflare-access`** (HTTP; the container image's default) — a conversation is bound to the verified Access identity (`sub`, or `email` if there is no `sub`), so the same caller can continue it across MCP sessions. A session `DELETE` doesn't discard it. The owner header can't be set in this mode. See [Cloudflare Access](#cloudflare-access).
+- **Neither set** — a conversation is bound to the MCP *connection* that created it, never to a fixed or shared key. Over stdio that's the single local process for that client. Over HTTP it's the `mcp-session-id`; if a call arrives over HTTP with no session established yet, server-side conversations refuse outright rather than silently falling back to a shared key — that fallback would leak history across unrelated callers.
+- **Owner header set** — a conversation is bound to the value of the named HTTP request header instead, so the same caller can continue it across MCP sessions/connections (useful behind a gateway that reconnects on every call — see [Troubleshooting](manual/troubleshooting.md)). This server never falls back to the MCP session key when the header is missing or unusable; it fails the call outright. **Only set this if the front-end proxy in front of this server replaces any client-supplied header of the same name on every request rather than appending to it** — an appending proxy would let a client spoof another user's identity. mcp-auth-proxy's `--header-mapping`/`HEADER_MAPPING` option is one way to produce such a header from an OIDC claim; consult its docs/source for the version you run to confirm it replaces rather than appends. As a second layer of defense, this server rejects the call outright if it ever sees more than one value for the header (a sign the header wasn't replaced) — but that check is not a substitute for a correctly configured proxy, only a way to fail loudly instead of silently trusting an ambiguous value.
 
-**Discarding conversations** — the [`conversations`](#conversations) tool's `delete` (one) or `clear` (all you own); the idle timeout (`HOUTINI_LM_CONVERSATION_TTL_MIN`, default 60 minutes, measured from the conversation's last use); and, over HTTP, **only when `HOUTINI_LM_CONVERSATION_OWNER_HEADER` is unset**, sending `DELETE` on the MCP session itself — that immediately discards every conversation owned by that session (see [Remote / HTTP transport](#remote--http-transport)). When the owner header is set, a session `DELETE` no longer discards conversations — they outlive the session that created them by design, and are discarded only via `delete`/`clear`/idle TTL.
+**Discarding conversations** — the [`conversations`](#conversations) tool's `delete` (one) or `clear` (all you own); the idle timeout (`HOUTINI_LM_CONVERSATION_TTL_MIN`, default 60 minutes, measured from the conversation's last use); and, over HTTP, **only when the MCP session is the owner**, sending `DELETE` on the MCP session itself — that immediately discards every conversation owned by that session (see [Remote / HTTP transport](#remote--http-transport)). When a caller identity is the owner, a session `DELETE` doesn't discard conversations — they outlive the session that created them by design, and are discarded only via `delete`/`clear`/idle TTL.
 
 **Known limitations** — this is a lightweight, in-memory feature, not a durable chat log:
 - Everything is lost on a process restart or redeploy. Nothing is persisted to disk.
@@ -500,7 +518,7 @@ Upload a large prompt in chunks, working around the MCP transport's per-request 
 - Concurrent calls appending to the *same* `conversation_id` at the same time have no guaranteed ordering.
 - `custom_prompt`'s "don't duplicate this context" check is an exact string match — whitespace or formatting differences between calls mean it won't be recognised as the same context, and will be recorded again.
 - Long conversations quietly shrink the output budget: `max_tokens` is capped against the whole prompt, retained history included, to fit the model's context window — so a long-running conversation can end up with less room for the answer than a fresh call would get, with no separate warning beyond the usual quality flags (e.g. `TRUNCATED`).
-- With `HOUTINI_LM_CONVERSATION_OWNER_HEADER` set, a conversation is no longer discarded when its creating MCP session ends — it stays in process memory until the idle TTL (`HOUTINI_LM_CONVERSATION_TTL_MIN`, default 60 minutes) expires, or until `delete`/`clear` is called.
+- When a caller identity owns it (see **Isolation boundary** above), a conversation is not discarded when its creating MCP session ends — it stays in process memory until the idle TTL (`HOUTINI_LM_CONVERSATION_TTL_MIN`, default 60 minutes) expires, or until `delete`/`clear` is called.
 
 **Sizing note** — a single very long `context` passed to `custom_prompt` can by itself consume most or all of `HOUTINI_LM_CONVERSATION_MAX_CHARS` (default 48,000 characters) in one call. If you plan to lean on `context` heavily inside a conversation, consider raising that variable — see [Configuration](#configuration).
 
@@ -519,7 +537,7 @@ Poll with jobs get, job_id: "7f3a1c2e-...". Result kept for 60min after completi
 
 **Retrieving** — call `jobs` with `action: "get"` and the `job_id`. A job moves through `pending` → `running` → `completed`/`failed`; poll with `wait_ms` to avoid a tight loop (see [`jobs`](#jobs)). A `completed` job's result is the same body a synchronous call would have returned, aside from truncation under `HOUTINI_LM_JOB_MAX_RESULT_CHARS`.
 
-**Isolation boundary** — identical to [conversations](#server-side-conversations): a job belongs to the MCP connection that submitted it, unless `HOUTINI_LM_CONVERSATION_OWNER_HEADER` is set, in which case it belongs to the named header's value instead. The two features share one owner-resolution mechanism and the same header, even though jobs and conversations are otherwise independent stores.
+**Isolation boundary** — identical to [conversations](#server-side-conversations): a job belongs to whoever would own a conversation in the same mode. The two features share one owner-resolution mechanism, even though jobs and conversations are otherwise independent stores.
 
 **Known limitations** — this is a lightweight, in-memory feature, not a durable job queue:
 - Everything is lost on a process restart or redeploy, including jobs still `running`. Nothing is persisted to disk.
@@ -564,10 +582,7 @@ create blobs chunks... -> seal -> custom_prompt({ context_blob_id: "3f9a1c2e-...
 
 `HOUTINI_LM_BLOB_MAX_CHARS` (default 2,000,000) and `HOUTINI_LM_BLOB_MAX_TOTAL_CHARS` (default 8,000,000) are separate again — per-blob and global-across-all-owners caps on how much a blob may hold at all, not chunk-size limits.
 
-**Isolation boundary** — the same two modes as [conversations](#server-side-conversations) and [jobs](#async-jobs), selected by whether `HOUTINI_LM_CONVERSATION_OWNER_HEADER` is set:
-
-- **Unset (default)** — a blob belongs to the MCP connection that created it. Over HTTP, sending `DELETE` on the MCP session immediately discards every blob owned by that session, same as it does for conversations and jobs.
-- **Set** — a blob belongs to the named header's value instead, so it survives across MCP sessions/connections for the same authenticated caller. A session `DELETE` no longer discards it — only `blobs delete` and the idle TTL do.
+**Isolation boundary** — the same modes as [conversations](#server-side-conversations): a blob belongs to whoever would own a conversation. When the MCP session is the owner, sending `DELETE` on it immediately discards every blob owned by that session. When a caller identity is the owner, a blob survives across MCP sessions and is discarded only via `blobs delete` or the idle TTL.
 
 **Known limitations** — this is a lightweight, in-memory upload buffer, not durable storage:
 - Everything is lost on a process restart or redeploy, including blobs mid-upload (`open`, not yet `seal`ed). Nothing is persisted to disk.
@@ -734,7 +749,7 @@ On **remote** providers (OpenRouter, DeepSeek, Groq, Cerebras, and anything dete
 | `HOUTINI_LM_CONVERSATION_MAX` | `50` | Max conversations held at once, across all owners. Oldest by last use is evicted on overflow. |
 | `HOUTINI_LM_CONVERSATION_MAX_TURNS` | `40` | Max user/assistant turns retained per conversation before the oldest are trimmed. |
 | `HOUTINI_LM_CONVERSATION_MAX_CHARS` | `48000` | Max total characters retained per conversation before the oldest turns are trimmed. A single very long `custom_prompt` `context` can consume most of this budget in one call — raise it if you lean on `context` heavily inside conversations. See [Server-side conversations](#server-side-conversations). |
-| `HOUTINI_LM_CONVERSATION_OWNER_HEADER` | unset | Name of an HTTP request header carrying an authenticated caller identity; when set, conversations are scoped to that identity instead of the MCP session. See [Server-side conversations § Isolation boundary](#server-side-conversations). |
+| `HOUTINI_LM_CONVERSATION_OWNER_HEADER` | unset | Name of an HTTP request header carrying an authenticated caller identity; when set, conversations are scoped to that identity instead of the MCP session. Not allowed with `MCP_AUTH_MODE=cloudflare-access`. See [Server-side conversations § Isolation boundary](#server-side-conversations). |
 | `HOUTINI_LM_JOBS` | `1` (on) | Enables `async` on `custom_prompt` and `code_task_files`, and the `jobs` tool. Set to `0` (also accepts `false`/`no`/`off`) to disable — both the parameter and the `jobs` tool disappear from the schema entirely rather than being present and erroring. Also doubles as a production kill switch: flip it off and redeploy to fall back to fully synchronous behaviour without rolling back the image. See [Async jobs](#async-jobs). |
 | `HOUTINI_LM_JOB_TTL_MIN` | `60` | Idle-expiry window for a job record, in minutes, measured from submission (not from completion). |
 | `HOUTINI_LM_JOB_MAX` | `50` | Max job records held at once, across all owners. Oldest by submission time is evicted on overflow. |

@@ -30,6 +30,7 @@ import {
   type Tool,
 } from '@modelcontextprotocol/sdk/types.js';
 import type { RequestHandlerExtra } from '@modelcontextprotocol/sdk/shared/protocol.js';
+import type { AuthInfo } from '@modelcontextprotocol/sdk/server/auth/types.js';
 import {
   profileModelsAtStartup,
   getCachedProfile,
@@ -74,6 +75,7 @@ import { isAbsolute, basename, resolve, sep } from 'node:path';
 import { createServer as createHttpServer } from 'node:http';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { randomUUID } from 'node:crypto';
+import { createGuard, loadConfig, type AccessRequest } from './mcpAccess.js';
 
 // Env var naming: HOUTINI_LM_* is the preferred namespace now that we
 // support more than just LM Studio. The legacy LM_STUDIO_* names remain
@@ -454,6 +456,30 @@ const CONVERSATION_MAX_CHARS = Math.max(1, parseInt(process.env.HOUTINI_LM_CONVE
 // casing an identity claim like `sub` could collapse two distinct users into
 // one owner key.
 const CONVERSATION_OWNER_HEADER = (process.env.HOUTINI_LM_CONVERSATION_OWNER_HEADER || '').trim().toLowerCase();
+// True once startHttpTransport() has turned on Cloudflare Access JWT
+// verification (MCP_AUTH_MODE=cloudflare-access). The owner key then comes
+// from the verified claims only — see resolveOwnerKey().
+let accessEnabled = false;
+
+/** True when conversations/jobs/blobs are owned by the MCP session itself, so ending the session discards them. */
+function ownerIsSessionId(): boolean {
+  return CONVERSATION_OWNER_HEADER === '' && !accessEnabled;
+}
+
+/**
+ * Owner key for a verified Access identity: `sub`, else `email`. Returns
+ * undefined when neither is usable, which the HTTP handler answers with 403.
+ */
+function accessOwner(claims: Record<string, unknown>): string | undefined {
+  for (const name of ['sub', 'email']) {
+    const value = claims[name];
+    if (typeof value === 'string' && value.trim() !== '' && value.length <= 512) {
+      return `access-${name}:${value}`;
+    }
+  }
+  return undefined;
+}
+
 const conversations = new ConversationStore({
   ttlMs: CONVERSATION_TTL_MIN * 60_000,
   maxConversations: CONVERSATION_MAX,
@@ -2463,7 +2489,9 @@ let ownerHeaderWarned = false;
  * rule) would be a cross-tenant leak in whichever feature copied it wrong,
  * not a cosmetic bug.
  *
- * Two resolution modes, selected once at startup by whether
+ * Over HTTP with MCP_AUTH_MODE=cloudflare-access, the owner key is the
+ * verified Access identity (see accessOwner()). Otherwise, two resolution
+ * modes, selected once at startup by whether
  * HOUTINI_LM_CONVERSATION_OWNER_HEADER is set (the env var name predates
  * jobs — phase 13 reuses it rather than introducing a second, since both
  * features need the exact same identity boundary):
@@ -2483,6 +2511,14 @@ function resolveOwnerKey(extra: HoutiniExtra): OwnerKeyResult {
   // over HTTP, or two different callers could share history.
   if (HOUTINI_LM_TRANSPORT === 'stdio') {
     return { kind: 'owner', owner: 'stdio-local' };
+  }
+
+  if (accessEnabled) {
+    // Set per request by handleHttpRequest() from the verified JWT. Never
+    // fall back to the session ID or a request header.
+    const owner = extra.authInfo?.extra?.owner;
+    if (typeof owner !== 'string') return { kind: 'error', reason: 'header-unusable' };
+    return { kind: 'owner', owner };
   }
 
   if (CONVERSATION_OWNER_HEADER !== '') {
@@ -4778,6 +4814,31 @@ type HoutiniSession = {
  * transport reports onclose.
  */
 async function startHttpTransport(): Promise<void> {
+  // MCP_AUTH_MODE unset keeps the previous behaviour (no verification, for
+  // installs behind their own authenticating proxy), unless CF_ACCESS_* shows
+  // that verification was intended. The container image sets it to
+  // cloudflare-access, and any other value — including an empty one — is
+  // validated here so a misconfiguration fails startup.
+  let guard: ReturnType<typeof createGuard> | undefined;
+  if (process.env.MCP_AUTH_MODE === undefined) {
+    const stray = Object.keys(process.env).filter((name) => name.startsWith('CF_ACCESS_'));
+    if (stray.length > 0) {
+      throw new Error(`${stray.join(', ')} set but MCP_AUTH_MODE is not; set MCP_AUTH_MODE=cloudflare-access (or disabled)`);
+    }
+    process.stderr.write('[houtini-lm] MCP_AUTH_MODE is unset: Access JWT verification is OFF\n');
+  } else {
+    const config = loadConfig(process.env);
+    if (config === null) {
+      process.stderr.write('[houtini-lm] MCP_AUTH_MODE=disabled: Access JWT verification is OFF\n');
+    } else {
+      if (CONVERSATION_OWNER_HEADER !== '') {
+        throw new Error('HOUTINI_LM_CONVERSATION_OWNER_HEADER cannot be set with MCP_AUTH_MODE=cloudflare-access (the owner comes from the verified JWT)');
+      }
+      guard = createGuard(config, { healthPath: '/healthz' });
+      accessEnabled = true;
+    }
+  }
+
   const sessions = new Map<string, HoutiniSession>();
 
   const httpServer = createHttpServer((req: IncomingMessage, res: ServerResponse) => {
@@ -4803,8 +4864,8 @@ async function startHttpTransport(): Promise<void> {
    * @modelcontextprotocol/sdk aborts in-flight request handlers when transport
    * is closed, so reaping a busy session would cancel an active inference call.
    *
-   * Job guard (JOBS_ENABLED && CONVERSATION_OWNER_HEADER === '' && jobs.countActive(sid) > 0):
-   * when the owner header is unset, transport.onclose calls jobs.clear(sessionId),
+   * Job guard (JOBS_ENABLED && ownerIsSessionId() && jobs.countActive(sid) > 0):
+   * when the session is the owner, transport.onclose calls jobs.clear(sessionId),
    * which would destroy the result of a running async job. The session is kept
    * alive until the job completes.
    */
@@ -4814,7 +4875,7 @@ async function startHttpTransport(): Promise<void> {
     for (const [sid, session] of sessions) {
       if (now - session.lastSeenAt <= HTTP_SESSION_TTL_MS) continue;
       if (session.inFlight > 0) continue;
-      if (JOBS_ENABLED && CONVERSATION_OWNER_HEADER === '' && jobs.countActive(sid) > 0) continue;
+      if (JOBS_ENABLED && ownerIsSessionId() && jobs.countActive(sid) > 0) continue;
       sessions.delete(sid);
       void session.transport.close().catch(() => {});
       reaped++;
@@ -4824,7 +4885,24 @@ async function startHttpTransport(): Promise<void> {
     }
   }
 
-  async function handleHttpRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
+  async function handleHttpRequest(req: AccessRequest & { auth?: AuthInfo }, res: ServerResponse): Promise<void> {
+    // Must stay first: nothing is served before the Access JWT is verified.
+    // The only exception is a loopback GET /healthz, which carries no claims.
+    if (guard) {
+      if (!(await guard(req, res))) return;
+      if (req.accessClaims !== undefined) {
+        const owner = accessOwner(req.accessClaims);
+        if (owner === undefined) {
+          process.stderr.write('[houtini-lm] Access JWT rejected: no sub or email claim\n');
+          res.writeHead(403, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'access_denied' }));
+          return;
+        }
+        // The SDK passes req.auth to tool handlers as extra.authInfo.
+        req.auth = { token: '', clientId: 'cloudflare-access', scopes: [], extra: { owner } };
+      }
+    }
+
     const url = new URL(req.url ?? '/', 'http://localhost');
 
     if (req.method === 'GET' && url.pathname === '/healthz') {
@@ -4875,8 +4953,8 @@ async function startHttpTransport(): Promise<void> {
     // written to the SSE branch — turning this on would silently kill the
     // keepalive pings during long inference calls.
     // enableDnsRebindingProtection is intentionally omitted (default false):
-    // this server sits behind mcp-auth-proxy, which terminates the public
-    // Host header before proxying here, so protection belongs there.
+    // this server sits behind an authenticating front end (mcp-auth-proxy, or
+    // Cloudflare Access verified above), which owns the public Host header.
     const transport = new StreamableHTTPServerTransport({
       sessionIdGenerator: () => randomUUID(),
       onsessioninitialized: (sid) => {
@@ -4901,7 +4979,7 @@ async function startHttpTransport(): Promise<void> {
       // on the same CONVERSATION_OWNER_HEADER === '' check. Same again for
       // blobs (phase 14-2/14-3) via resolveBlobOwner().
       if (transport.sessionId) {
-        if (CONVERSATION_OWNER_HEADER === '') {
+        if (ownerIsSessionId()) {
           conversations.clear(transport.sessionId);
           jobs.clear(transport.sessionId);
           blobs.clear(transport.sessionId);
