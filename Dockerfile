@@ -35,6 +35,11 @@ COPY --from=build /app/dist ./dist
 # container rather than depending on the base image's passwd defaults.
 ENV HOME=/home/node
 
+# HTTP transport only: require a valid Cloudflare Access JWT. Startup fails
+# until CF_ACCESS_TEAM_DOMAIN and CF_ACCESS_AUD are set. Behind a different
+# authenticating proxy, override with MCP_AUTH_MODE=disabled. No effect on stdio.
+ENV MCP_AUTH_MODE=cloudflare-access
+
 # Neither module creates its state directory until it's actually needed
 # (mkdirSync at first use), so it doesn't exist in the image yet. Create it
 # now, owned by node:node, so a named volume mounted here on first run

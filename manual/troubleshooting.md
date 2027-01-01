@@ -75,7 +75,7 @@ Per-model stats key on the model id the backend reports. Serve the same weights 
 - It sat idle past `HOUTINI_LM_CONVERSATION_TTL_MIN` (default 60 minutes) and was swept away.
 - It was evicted by the LRU cap - `HOUTINI_LM_CONVERSATION_MAX` (default 50) conversations total, across every owner, and this one was the oldest when a new one pushed past the limit.
 - The server process restarted or was redeployed - conversations are in-memory only, nothing survives that.
-- You're on the HTTP transport and reconnected, landing on a new `mcp-session-id` - conversations are scoped to the MCP session that created them, and a fresh session can't see the old one's (including one you deliberately or accidentally `DELETE`d). **This does not apply on a server running with `HOUTINI_LM_CONVERSATION_OWNER_HEADER` set** - there, conversations are scoped to an authenticated caller identity instead of the session, so a new session from the same caller can still see them.
+- You're on the HTTP transport and reconnected, landing on a new `mcp-session-id` - conversations are scoped to the MCP session that created them, and a fresh session can't see the old one's (including one you deliberately or accidentally `DELETE`d). **This does not apply on a server running with `MCP_AUTH_MODE=cloudflare-access` (the container image's default) or with `HOUTINI_LM_CONVERSATION_OWNER_HEADER` set** - there, conversations are scoped to an authenticated caller identity instead of the session, so a new session from the same caller can still see them.
 - The id belongs to a different owner entirely.
 
 There's nothing to recover - start a new conversation with `start_conversation: true` rather than retrying the old id. See [Server-side conversations](../README.md#server-side-conversations) in the README for how the lifecycle works.
@@ -87,7 +87,7 @@ There's nothing to recover - start a new conversation with `start_conversation: 
 - It sat past `HOUTINI_LM_JOB_TTL_MIN` (default 60 minutes, measured from submission) and was swept away.
 - It was evicted by the LRU cap - `HOUTINI_LM_JOB_MAX` (default 50) job records total, across every owner.
 - The server process restarted or was redeployed - jobs are in-memory only, including ones that were still `running`, nothing survives that.
-- You're on the HTTP transport and reconnected, landing on a new `mcp-session-id` - jobs are scoped to the MCP session that submitted them, same as conversations when `HOUTINI_LM_CONVERSATION_OWNER_HEADER` is unset. **This does not apply when that variable is set** - jobs are then scoped to an authenticated caller identity instead, so a new session from the same caller can still see them.
+- You're on the HTTP transport and reconnected, landing on a new `mcp-session-id` - jobs are scoped to the MCP session that submitted them, same as conversations by default. **This does not apply with `MCP_AUTH_MODE=cloudflare-access` (the container image's default) or with `HOUTINI_LM_CONVERSATION_OWNER_HEADER` set** - jobs are then scoped to an authenticated caller identity instead, so a new session from the same caller can still see them.
 - You (or something else with access) already called `delete` on it.
 - The id belongs to a different owner entirely.
 
